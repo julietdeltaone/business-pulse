@@ -297,7 +297,9 @@ function ppLog_(status, count, note) {
   try {
     var sh = SpreadsheetApp.openById(ppProp_('ADMIN_DATA_ID', PP.ADMIN_DATA_ID)).getSheetByName('RunLog');
     var now = Utilities.formatDate(new Date(), 'America/New_York', "yyyy-MM-dd'T'HH:mm:ssXXX");
-    sh.appendRow([PP.ROUTINE, now, status, count, PP.WRITER, note || '', '', PP.ROUTINE_ID]);
+    // RunLog is newest-first: insert under the header instead of appending at the bottom.
+    sh.insertRowBefore(2);
+    sh.getRange(2, 1, 1, 8).setValues([[PP.ROUTINE, now, status, count, PP.WRITER, note || '', '', PP.ROUTINE_ID]]);
   } catch (e) { console.log('RunLog write failed: ' + e); }
 }
 
