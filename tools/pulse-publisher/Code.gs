@@ -37,7 +37,10 @@ var PP = {
   ACTIVITY_WIDTH: 89, // the old build cut activity text to 89 characters (checked against the live site)
   NOTE_WIDTH: 140,    // and web sweep notes to 138-142 (all match)
   // Blocks the sheet holds. Everything else in PULSE_DATA comes from pulse-base.json.
-  SHEET_TABS: ['Competitors', 'IG Followers', 'IG Activity', 'FB Activity', 'Presence', 'Web Sweep']
+  SHEET_TABS: ['Competitors', 'IG Followers', 'IG Activity', 'FB Activity', 'Presence', 'Web Sweep'],
+  // Dec 8 2026: the IG Posts tab (Luna writes it daily) now feeds igPosts. Optional: if it is missing or empty the base copy is kept.
+  OPTIONAL_TABS: ['IG Posts', 'AI Visibility v2', 'Recommendations'],
+  IG_POSTS_KEEP_DAYS: 100
 };
 
 /* ============================== BUILD (pure, no Google services) ============================== */
@@ -148,6 +151,48 @@ function ppPresence_(rows, generated) {
   };
 }
 
+/** igPosts: { handle: [ {date, permalink, type, likes, comments}, ... newest first ] } from the IG Posts tab. */
+function ppIgPosts_(rows, nowIso) {
+  var out = {}, seen = {}, cut = new Date(new Date(nowIso).getTime() - PP.IG_POSTS_KEEP_DAYS * 86400000).toISOString().slice(0, 10);
+  rows.forEach(function (r) {
+    var h = String(r.handle || '').trim(), d = String(r.date || '').slice(0, 10);
+    if (!h || !/^\d{4}-\d{2}-\d{2}$/.test(d) || d < cut) return;
+    var k = String(r.permalink || '').trim() || (h + d + r.likes + r.comments);
+    if (seen[k]) return; seen[k] = 1;
+    (out[h] = out[h] || []).push({ date: d, permalink: String(r.permalink || '').trim() || null, type: ppStr_(r.type), likes: ppNum_(r.likes), comments: ppNum_(r.comments) });
+  });
+  Object.keys(out).forEach(function (h) { out[h].sort(function (a, b) { return a.date < b.date ? 1 : a.date > b.date ? -1 : 0; }); });
+  return out;
+}
+
+/** aiChecks from the AI Visibility v2 tab (one row per answer). Same shape as the old records, plus url and position. */
+function ppAiV2_(rows) {
+  var out = [];
+  rows.forEach(function (r) {
+    var d = String(r.run_date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || !r.assistant) return;
+    var named = String(r.named || '').split(';').map(function (x) { return x.trim(); }).filter(Boolean);
+    var cited = String(r.sources || '').split(';').map(function (x) { return x.trim(); }).filter(Boolean);
+    var rec = { date: d, engine: String(r.assistant).trim(), prompt_id: String(r.prompt_id || '').trim(), named: named, cited: cited, completed: named.length > 0, run_no: ppNum_(r.run_no), position: ppNum_(r.jd_position), url: String(r.proof || '').trim() || null };
+    out.push(rec);
+  });
+  return out;
+}
+
+/** recommendations: the newest week_of in the Recommendations tab -> { generated, items[] }. */
+function ppRecs_(rows) {
+  var weeks = rows.map(function (r) { return String(r.week_of || '').slice(0, 10); }).filter(function (w) { return /^\d{4}-\d{2}-\d{2}$/.test(w); }).sort();
+  if (!weeks.length) return null;
+  var wk = weeks[weeks.length - 1], items = [];
+  rows.filter(function (r) { return String(r.week_of).slice(0, 10) === wk && String(r.status || 'published').toLowerCase() !== 'retired'; })
+    .sort(function (a, b) { return ppNum_(a.rank) - ppNum_(b.rank); })
+    .forEach(function (r) {
+      var ev = []; try { ev = JSON.parse(r.evidence_json || '[]'); } catch (e) { ev = []; }
+      items.push({ kind: ppStr_(r.kind), title: ppStr_(r.title), body: ppStr_(r.body), evidence: ev });
+    });
+  return items.length ? { generated: wk, items: items.slice(0, 10) } : null;
+}
+
 function ppWebSweep_(rows) {
   // one row per page in the sheet -> one entry per run (date + run_label), first-seen order
   var runs = [], idx = {};
@@ -232,6 +277,18 @@ function ppBuild(tabs, base, nowIso) {
     webSweepHistory: ppWebSweep_(ppRows_(tabs['Web Sweep']))
   };
   built.webSweepHistory = ppMergeRuns_(built.webSweepHistory, base.webSweepHistory);
+  if (tabs['IG Posts'] && tabs['IG Posts'].length > 1) {
+    var igp = ppIgPosts_(ppRows_(tabs['IG Posts']), nowIso);
+    if (Object.keys(igp).length) built.igPosts = igp; // otherwise the base copy carries, as before
+  }
+  if (tabs['AI Visibility v2'] && tabs['AI Visibility v2'].length > 1) {
+    var v2 = ppAiV2_(ppRows_(tabs['AI Visibility v2']));
+    if (v2.length) built.aiChecks = (base.aiChecks || []).concat(v2); // old audit history stays, v2 runs follow
+  }
+  if (tabs['Recommendations'] && tabs['Recommendations'].length > 1) {
+    var rc = ppRecs_(ppRows_(tabs['Recommendations']));
+    if (rc) built.recommendations = rc;
+  }
   built = ppScrub_(built);
 
   // Guard rails
@@ -286,7 +343,7 @@ function ppWriteFile_(name, text, mime) {
 
 function ppReadTabs_() {
   var ss = SpreadsheetApp.getActiveSpreadsheet(), tabs = {};
-  PP.SHEET_TABS.forEach(function (t) {
+  PP.SHEET_TABS.concat(PP.OPTIONAL_TABS).forEach(function (t) {
     var sh = ss.getSheetByName(t);
     tabs[t] = sh ? sh.getDataRange().getDisplayValues() : null;
   });
@@ -301,6 +358,32 @@ function ppLog_(status, count, note) {
     sh.insertRowBefore(2);
     sh.getRange(2, 1, 1, 8).setValues([[PP.ROUTINE, now, status, count, PP.WRITER, note || '', '', PP.ROUTINE_ID]]);
   } catch (e) { console.log('RunLog write failed: ' + e); }
+  if (status !== 'dry-run') ppRegistry_(status, count);
+}
+
+// Dec 3, 2026: also update this routine's own row in Admin Data > Routines (found by routine_id),
+// so the Command Center Admin page stops flagging the Publisher as overdue.
+function ppRegistry_(status, count) {
+  try {
+    var sh = SpreadsheetApp.openById(ppProp_('ADMIN_DATA_ID', PP.ADMIN_DATA_ID)).getSheetByName('Routines');
+    var vals = sh.getDataRange().getValues(), hdr = vals[0].map(function (h) { return String(h).trim().toLowerCase(); });
+    var cId = hdr.indexOf('routine_id'), cRun = hdr.indexOf('last_run'), cSt = hdr.indexOf('last_status'),
+        cCnt = hdr.indexOf('last_output_count'), cAmPm = hdr.indexOf('last_run_am_pm');
+    if (cId < 0 || cRun < 0) { console.log('Registry write skipped: columns not found'); return; }
+    for (var r = 1; r < vals.length; r++) {
+      if (String(vals[r][cId]).trim() !== PP.ROUTINE_ID) continue;
+      var d = new Date(), row = r + 1;
+      sh.getRange(row, cRun + 1).setValue(Utilities.formatDate(d, 'America/New_York', "yyyy-MM-dd'T'HH:mm:ssXXX"));
+      if (cSt >= 0) sh.getRange(row, cSt + 1).setValue(status);
+      if (cCnt >= 0) sh.getRange(row, cCnt + 1).setValue(count);
+      if (cAmPm >= 0) {
+        var cell = sh.getRange(row, cAmPm + 1);
+        if (!cell.getFormula()) cell.setValue(Utilities.formatDate(d, 'America/New_York', 'M/d/yyyy h:mm a'));
+      }
+      return;
+    }
+    console.log('Registry write skipped: no row with routine_id ' + PP.ROUTINE_ID);
+  } catch (e) { console.log('Registry write failed: ' + e); }
 }
 
 function ppFetch_(url, opt, tries) {
